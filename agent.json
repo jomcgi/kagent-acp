@@ -1,0 +1,9 @@
+{
+  "id": "kagent",
+  "name": "kagent",
+  "version": "0.1.0",
+  "description": "Connect any ACP client directly to Kubernetes-native kagent agents using your own identity.",
+  "repository": "https://github.com/jomcgi/kagent-acp",
+  "authors": ["Joe McGinley"],
+  "license": "Apache-2.0"
+}
