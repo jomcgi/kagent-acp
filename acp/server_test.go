@@ -453,3 +453,27 @@ func TestACPInteractiveSignInElicitationAndLogout(t *testing.T) {
 		t.Fatalf("Run exited with error: %v", err)
 	}
 }
+
+func TestBuildA2APartsMergesTextBeforeImages(t *testing.T) {
+	parts, plain := buildA2AParts([]ContentBlock{
+		{Type: "text", Text: "system instructions"},
+		{Type: "image", Data: "iVBORw0KGgo=", MimeType: "image/png", Name: "shot.png"},
+		{Type: "text", Text: "user question"},
+		{Type: "resource_link", URI: "https://example.com", Name: "doc"},
+	})
+	if len(parts) != 2 {
+		t.Fatalf("expected 2 parts (1 merged text + 1 image), got %d: %+v", len(parts), parts)
+	}
+	if parts[0].Text == "" || len(parts[0].Raw) != 0 {
+		t.Fatalf("parts[0] must be merged text part, got %+v", parts[0])
+	}
+	if !strings.Contains(parts[0].Text, "system instructions") || !strings.Contains(parts[0].Text, "user question") || !strings.Contains(parts[0].Text, "[doc](https://example.com)") {
+		t.Fatalf("merged text missing blocks: %q", parts[0].Text)
+	}
+	if plain != parts[0].Text {
+		t.Fatalf("plain text mismatch: %q != %q", plain, parts[0].Text)
+	}
+	if len(parts[1].Raw) == 0 || parts[1].MediaType != "image/png" {
+		t.Fatalf("parts[1] must be raw image part, got %+v", parts[1])
+	}
+}

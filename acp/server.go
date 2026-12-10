@@ -736,8 +736,10 @@ func (s *Server) handleSessionPrompt(ctx context.Context, req *Request) {
 		return
 	}
 
+	userText := extractUserText(plainText)
+
 	// Intercept built-in kagent slash commands locally.
-	if handled, reply, err := s.maybeHandleSlashCommand(turnCtx, st, strings.TrimSpace(plainText)); handled {
+	if handled, reply, err := s.maybeHandleSlashCommand(turnCtx, st, strings.TrimSpace(userText)); handled {
 		if err != nil {
 			s.writeError(req.ID, ErrCodeServerError, err.Error())
 			return
@@ -750,7 +752,7 @@ func (s *Server) handleSessionPrompt(ctx context.Context, req *Request) {
 	}
 
 	// Lazily bind a new kagent Session on the first real user prompt.
-	if err := s.ensureBoundSession(turnCtx, st, plainText); err != nil {
+	if err := s.ensureBoundSession(turnCtx, st, userText); err != nil {
 		s.writeBackendError(req.ID, "create kagent session", err)
 		return
 	}
@@ -1319,13 +1321,12 @@ func buildModelMetadata(agents []kagent.Agent, selected kagent.AgentRef) (*Sessi
 }
 
 func buildA2AParts(blocks []ContentBlock) ([]kagent.Part, string) {
-	var parts []kagent.Part
 	var textParts []string
+	var imageParts []kagent.Part
 	for _, b := range blocks {
 		switch b.Type {
 		case "text":
 			if b.Text != "" {
-				parts = append(parts, kagent.Part{Text: b.Text})
 				textParts = append(textParts, b.Text)
 			}
 		case "image":
@@ -1336,7 +1337,7 @@ func buildA2AParts(blocks []ContentBlock) ([]kagent.Part, string) {
 					if mime == "" {
 						mime = "image/png"
 					}
-					parts = append(parts, kagent.Part{Raw: raw, MediaType: mime, Filename: b.Name})
+					imageParts = append(imageParts, kagent.Part{Raw: raw, MediaType: mime, Filename: b.Name})
 				}
 			}
 		case "resource":
@@ -1345,9 +1346,7 @@ func buildA2AParts(blocks []ContentBlock) ([]kagent.Part, string) {
 				if label == "" {
 					label = "resource"
 				}
-				snippet := fmt.Sprintf("[%s]\n%s", label, b.Resource.Text)
-				parts = append(parts, kagent.Part{Text: snippet})
-				textParts = append(textParts, snippet)
+				textParts = append(textParts, fmt.Sprintf("[%s]\n%s", label, b.Resource.Text))
 			}
 		case "resource_link":
 			if b.URI != "" {
@@ -1355,16 +1354,37 @@ func buildA2AParts(blocks []ContentBlock) ([]kagent.Part, string) {
 				if b.Name != "" {
 					snippet = fmt.Sprintf("[%s](%s)", b.Name, b.URI)
 				}
-				parts = append(parts, kagent.Part{Text: snippet})
 				textParts = append(textParts, snippet)
 			}
 		}
 	}
-	return parts, strings.Join(textParts, "\n")
+	// kagent's harness runtime requires a single text part first, followed only
+	// by raw image parts. Merge all text/resource blocks into one part.
+	combined := strings.Join(textParts, "\n\n")
+	parts := make([]kagent.Part, 0, 1+len(imageParts))
+	if combined != "" {
+		parts = append(parts, kagent.Part{Text: combined})
+	}
+	parts = append(parts, imageParts...)
+	return parts, combined
+}
+
+func extractUserText(prompt string) string {
+	const openTag = "<user_request>"
+	const closeTag = "</user_request>"
+	if start := strings.Index(prompt, openTag); start >= 0 {
+		rest := prompt[start+len(openTag):]
+		if end := strings.Index(rest, closeTag); end >= 0 {
+			if inner := strings.TrimSpace(rest[:end]); inner != "" {
+				return inner
+			}
+		}
+	}
+	return strings.TrimSpace(prompt)
 }
 
 func deriveSessionTitle(prompt string) string {
-	line := strings.TrimSpace(prompt)
+	line := extractUserText(prompt)
 	if idx := strings.IndexAny(line, "\r\n"); idx >= 0 {
 		line = strings.TrimSpace(line[:idx])
 	}
