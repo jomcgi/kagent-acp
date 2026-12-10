@@ -24,23 +24,9 @@ go install github.com/jomcgi/kagent-acp/cmd/kagent-acp@latest
 
 ## Quick start
 
-### 1. Direct to a kagent controller (e.g. `kubectl port-forward`)
+### Option A: Native ACP Browser Sign-In (OIDC — recommended)
 
-```bash
-kubectl -n kagent port-forward svc/kagent-controller 8083:8083
-```
-
-Configure `kagent-acp` with your identity token (static token, token file, or shell command outputting a bearer token or Kubernetes `ExecCredential` JSON):
-
-```bash
-kagent-acp \
-  --url http://127.0.0.1:8083 \
-  --token-cmd "kubectl create token my-user -n my-namespace --audience=kagent-invocation"
-```
-
-### 2. T3 Code configuration
-
-Add a custom local ACP provider in T3 Code settings (`providerInstances`):
+Configure `kagent-acp` with your OIDC issuer and client ID. T3 Code (or any ACP client supporting `authMethods` + `elicitation/create`) automatically shows a native **Sign in** and **Sign out** button — supporting both **OAuth 2.0 Device Flow** (works from mobile/remote browsers) and **PKCE (`authorization_code`)**, with automatic `refresh_token` rotation cached in `~/.config/kagent-acp/tokens.json`:
 
 ```json
 {
@@ -53,11 +39,22 @@ Add a custom local ACP provider in T3 Code settings (`providerInstances`):
       "commandPath": "/path/to/kagent-acp",
       "commandArgs": [
         "--url", "http://127.0.0.1:8083",
-        "--token-cmd", "kubectl create token my-user -n my-namespace --audience=kagent-invocation"
+        "--oidc-issuer", "https://auth.example.com/application/o/kagent/",
+        "--oidc-client-id", "kagent-acp"
       ]
     }
   }
 }
+```
+
+### Option B: Token / `ExecCredential` command (e.g. `kubectl`)
+
+```bash
+kubectl -n kagent port-forward svc/kagent-controller 8083:8083
+
+kagent-acp \
+  --url http://127.0.0.1:8083 \
+  --token-cmd "kubectl create token my-user -n my-namespace --audience=kagent-invocation"
 ```
 
 ### 3. Built-in slash commands

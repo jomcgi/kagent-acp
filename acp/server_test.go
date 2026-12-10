@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -311,5 +312,144 @@ func TestACPLifecycleNewPromptListLoad(t *testing.T) {
 		if !strings.Contains(outStr2, want) {
 			t.Errorf("expected %q in reloaded output:\n%s", want, outStr2)
 		}
+	}
+}
+
+type fakeSignIn struct {
+	mu       sync.Mutex
+	signedIn bool
+	loggedOut bool
+}
+
+func (f *fakeSignIn) SignIn(ctx context.Context, prompt kagent.OIDCPromptFunc) error {
+	if err := prompt(ctx, "https://auth.example.com/authorize?state=abc", "ABCD-1234"); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	f.signedIn = true
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakeSignIn) Logout() error {
+	f.mu.Lock()
+	f.signedIn = false
+	f.loggedOut = true
+	f.mu.Unlock()
+	return nil
+}
+
+type authGatedBackend struct {
+	*fakeBackend
+	signIn *fakeSignIn
+}
+
+func (b *authGatedBackend) ListAgents(ctx context.Context, ns string) ([]kagent.Agent, error) {
+	b.signIn.mu.Lock()
+	ok := b.signIn.signedIn
+	b.signIn.mu.Unlock()
+	if !ok {
+		return nil, kagent.ErrAuthRequired
+	}
+	return b.fakeBackend.ListAgents(ctx, ns)
+}
+
+func TestACPInteractiveSignInElicitationAndLogout(t *testing.T) {
+	signIn := &fakeSignIn{}
+	backend := &authGatedBackend{fakeBackend: newFakeBackend(), signIn: signIn}
+
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+
+	srv, err := NewServer(Config{
+		Backend: backend,
+		SignIn:  signIn,
+		In:      inR,
+		Out:     outW,
+		Err:     &bytes.Buffer{},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.Run(context.Background())
+		outW.Close()
+	}()
+
+	dec := json.NewDecoder(outR)
+	writeMsg := func(v any) {
+		b, _ := json.Marshal(v)
+		_, _ = inW.Write(append(b, '\n'))
+	}
+
+	// 1. initialize advertises oidc authMethod + logout capability.
+	writeMsg(map[string]any{"jsonrpc": "2.0", "id": 1, "method": MethodInitialize, "params": map[string]any{"protocolVersion": 1}})
+	var r1 struct {
+		Result InitializeResult `json:"result"`
+	}
+	if err := dec.Decode(&r1); err != nil {
+		t.Fatalf("decode init: %v", err)
+	}
+	if len(r1.Result.AuthMethods) != 1 || r1.Result.AuthMethods[0].ID != "oidc" || r1.Result.AgentCapabilities.Auth == nil {
+		t.Fatalf("unexpected init auth capabilities: %+v", r1.Result)
+	}
+
+	// 2. session/new before sign-in must return ACP -32000 (auth required).
+	writeMsg(map[string]any{"jsonrpc": "2.0", "id": 2, "method": MethodSessionNew, "params": map[string]any{}})
+	var r2 Response
+	if err := dec.Decode(&r2); err != nil {
+		t.Fatalf("decode session/new err: %v", err)
+	}
+	if r2.Error == nil || r2.Error.Code != ErrCodeAuthRequired {
+		t.Fatalf("expected -32000 auth required, got %+v", r2.Error)
+	}
+
+	// 3. authenticate triggers elicitation/create (mode=url) -> client accepts -> elicitation/complete + authenticate ok.
+	writeMsg(map[string]any{"jsonrpc": "2.0", "id": 3, "method": MethodAuthenticate, "params": map[string]any{"methodId": "oidc"}})
+	var elicReq struct {
+		ID     string                     `json:"id"`
+		Method string                     `json:"method"`
+		Params ElicitationCreateURLParams `json:"params"`
+	}
+	if err := dec.Decode(&elicReq); err != nil {
+		t.Fatalf("decode elicitation/create: %v", err)
+	}
+	if elicReq.Method != MethodElicitationCreate || elicReq.Params.Mode != "url" || !strings.Contains(elicReq.Params.URL, "auth.example.com") {
+		t.Fatalf("unexpected elicitation request: %+v", elicReq)
+	}
+	writeMsg(map[string]any{"jsonrpc": "2.0", "id": elicReq.ID, "result": map[string]any{"action": "accept"}})
+
+	// Expect elicitation/complete notification and authenticate response (in order).
+	var notif Notification
+	if err := dec.Decode(&notif); err != nil || notif.Method != MethodElicitationComplete {
+		t.Fatalf("expected elicitation/complete, got %+v err=%v", notif, err)
+	}
+	var authResp Response
+	if err := dec.Decode(&authResp); err != nil || authResp.Error != nil {
+		t.Fatalf("expected authenticate success, got %+v err=%v", authResp, err)
+	}
+
+	// 4. session/new now succeeds!
+	writeMsg(map[string]any{"jsonrpc": "2.0", "id": 4, "method": MethodSessionNew, "params": map[string]any{}})
+	var r4 Response
+	if err := dec.Decode(&r4); err != nil || r4.Error != nil {
+		t.Fatalf("expected session/new success after auth, got %+v err=%v", r4, err)
+	}
+	// Drain available_commands_update notification.
+	var cmdNotif Notification
+	_ = dec.Decode(&cmdNotif)
+
+	// 5. logout clears auth state.
+	writeMsg(map[string]any{"jsonrpc": "2.0", "id": 5, "method": MethodLogout, "params": map[string]any{}})
+	var r5 Response
+	if err := dec.Decode(&r5); err != nil || r5.Error != nil || !signIn.loggedOut {
+		t.Fatalf("expected logout success, got %+v loggedOut=%v err=%v", r5, signIn.loggedOut, err)
+	}
+
+	inW.Close()
+	if err := <-done; err != nil {
+		t.Fatalf("Run exited with error: %v", err)
 	}
 }

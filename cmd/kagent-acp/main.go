@@ -36,6 +36,14 @@ func main() {
 		tokenFlag          string
 		tokenFileFlag      string
 		tokenCmdFlag       string
+		oidcIssuerFlag     string
+		oidcClientIDFlag   string
+		oidcClientSecFlag  string
+		oidcScopesFlag     string
+		oidcFlowFlag       string
+		oidcRedirectFlag   string
+		oidcUseIDToken     bool
+		oidcTokenStoreFlag string
 		headerFlags        headerSlice
 		namespaceFlag      string
 		defaultAgentFlag   string
@@ -54,6 +62,14 @@ func main() {
 	fs.StringVar(&tokenFlag, "token", "", "Static bearer token for kagent auth (env: KAGENT_TOKEN)")
 	fs.StringVar(&tokenFileFlag, "token-file", "", "Path to bearer token file for kagent auth (env: KAGENT_TOKEN_FILE)")
 	fs.StringVar(&tokenCmdFlag, "token-cmd", "", "Shell command printing a bearer token or Kubernetes ExecCredential JSON (env: KAGENT_TOKEN_CMD)")
+	fs.StringVar(&oidcIssuerFlag, "oidc-issuer", "", "OIDC issuer URL for native ACP browser sign-in (env: KAGENT_OIDC_ISSUER)")
+	fs.StringVar(&oidcClientIDFlag, "oidc-client-id", "", "OIDC client ID for native ACP browser sign-in (env: KAGENT_OIDC_CLIENT_ID)")
+	fs.StringVar(&oidcClientSecFlag, "oidc-client-secret", "", "Optional OIDC client secret for confidential clients (env: KAGENT_OIDC_CLIENT_SECRET)")
+	fs.StringVar(&oidcScopesFlag, "oidc-scopes", "openid profile email offline_access", "Space- or comma-separated OIDC scopes (env: KAGENT_OIDC_SCOPES)")
+	fs.StringVar(&oidcFlowFlag, "oidc-flow", "auto", "OIDC sign-in flow: auto (device flow if supported, else PKCE), device, or pkce (env: KAGENT_OIDC_FLOW)")
+	fs.StringVar(&oidcRedirectFlag, "oidc-redirect-uri", "http://localhost:18000", "Local loopback redirect URI for PKCE sign-in (env: KAGENT_OIDC_REDIRECT_URI)")
+	fs.BoolVar(&oidcUseIDToken, "oidc-use-id-token", false, "Send OIDC id_token instead of access_token as Bearer credential")
+	fs.StringVar(&oidcTokenStoreFlag, "oidc-token-store", "", "Path to persist OIDC tokens (default: ~/.config/kagent-acp/tokens.json)")
 	fs.Var(&headerFlags, "header", "Repeatable 'Key: Value' header sent on HTTP/gRPC requests (e.g. trusted-proxy headers)")
 	fs.StringVar(&namespaceFlag, "namespace", "", "Optional Kubernetes namespace filter for discovered kagent Agents (env: KAGENT_NAMESPACE)")
 	fs.StringVar(&defaultAgentFlag, "default-agent", "", "Optional default kagent Agent (namespace/name) for new sessions (env: KAGENT_DEFAULT_AGENT)")
@@ -94,7 +110,31 @@ func main() {
 		headers[k] = v
 	}
 
+	var oidcAuth *kagent.OIDCAuthenticator
+	oidcIssuer := firstNonEmpty(oidcIssuerFlag, os.Getenv("KAGENT_OIDC_ISSUER"))
+	oidcClientID := firstNonEmpty(oidcClientIDFlag, os.Getenv("KAGENT_OIDC_CLIENT_ID"))
+	if oidcIssuer != "" || oidcClientID != "" {
+		scopesRaw := firstNonEmpty(oidcScopesFlag, os.Getenv("KAGENT_OIDC_SCOPES"))
+		scopes := strings.Fields(strings.ReplaceAll(scopesRaw, ",", " "))
+		var err error
+		oidcAuth, err = kagent.NewOIDCAuthenticator(kagent.OIDCConfig{
+			IssuerURL:      oidcIssuer,
+			ClientID:       oidcClientID,
+			ClientSecret:   firstNonEmpty(oidcClientSecFlag, os.Getenv("KAGENT_OIDC_CLIENT_SECRET")),
+			Scopes:         scopes,
+			Flow:           firstNonEmpty(oidcFlowFlag, os.Getenv("KAGENT_OIDC_FLOW")),
+			RedirectURI:    firstNonEmpty(oidcRedirectFlag, os.Getenv("KAGENT_OIDC_REDIRECT_URI")),
+			UseIDToken:     oidcUseIDToken,
+			TokenStorePath: firstNonEmpty(oidcTokenStoreFlag, os.Getenv("KAGENT_OIDC_TOKEN_STORE")),
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "kagent-acp: %v\n", err)
+			os.Exit(2)
+		}
+	}
+
 	auth := kagent.NewAuthProvider(kagent.AuthConfig{
+		OIDC:      oidcAuth,
 		Token:     firstNonEmpty(tokenFlag, os.Getenv("KAGENT_TOKEN")),
 		TokenFile: firstNonEmpty(tokenFileFlag, os.Getenv("KAGENT_TOKEN_FILE")),
 		TokenCmd:  firstNonEmpty(tokenCmdFlag, os.Getenv("KAGENT_TOKEN_CMD")),
@@ -122,8 +162,14 @@ func main() {
 		}
 	}
 
+	var signInFlow acp.SignInFlow
+	if oidcAuth != nil {
+		signInFlow = oidcAuth
+	}
+
 	srv, err := acp.NewServer(acp.Config{
 		Backend:      &acp.ClientBackend{Client: client},
+		SignIn:       signInFlow,
 		Version:      version,
 		Namespace:    firstNonEmpty(namespaceFlag, os.Getenv("KAGENT_NAMESPACE")),
 		DefaultAgent: firstNonEmpty(defaultAgentFlag, os.Getenv("KAGENT_DEFAULT_AGENT")),

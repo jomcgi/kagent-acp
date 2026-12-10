@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -78,9 +79,16 @@ func (b *ClientBackend) CancelTask(ctx context.Context, agent kagent.AgentRef, t
 	return b.Client.A2A().CancelTask(ctx, agent, taskID)
 }
 
+// SignInFlow abstracts interactive sign-in / sign-out (e.g. *kagent.OIDCAuthenticator).
+type SignInFlow interface {
+	SignIn(ctx context.Context, prompt kagent.OIDCPromptFunc) error
+	Logout() error
+}
+
 // Config configures an ACP Server.
 type Config struct {
 	Backend      Backend
+	SignIn       SignInFlow
 	Version      string
 	Namespace    string
 	DefaultAgent string
@@ -113,6 +121,10 @@ type Server struct {
 	errOut io.Writer
 
 	writeMu sync.Mutex
+	callSeq atomic.Int64
+
+	pendingMu    sync.Mutex
+	pendingCalls map[string]chan Response
 
 	mu         sync.Mutex
 	sessions   map[string]*sessionState
@@ -138,12 +150,13 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 
 	s := &Server{
-		cfg:        cfg,
-		in:         cfg.In,
-		out:        cfg.Out,
-		errOut:     cfg.Err,
-		sessions:   make(map[string]*sessionState),
-		sessionMap: make(map[string]string),
+		cfg:          cfg,
+		in:           cfg.In,
+		out:          cfg.Out,
+		errOut:       cfg.Err,
+		pendingCalls: make(map[string]chan Response),
+		sessions:     make(map[string]*sessionState),
+		sessionMap:   make(map[string]string),
 	}
 	s.loadStateFile()
 	return s, nil
@@ -166,23 +179,58 @@ func (s *Server) Run(ctx context.Context) error {
 			continue
 		}
 
-		var req Request
-		if err := json.Unmarshal([]byte(line), &req); err != nil {
+		// Distinguish incoming requests/notifications (have "method") from client
+		// responses to our own outgoing requests (e.g. elicitation/create).
+		var envelope struct {
+			JSONRPC string          `json:"jsonrpc"`
+			ID      json.RawMessage `json:"id,omitempty"`
+			Method  string          `json:"method,omitempty"`
+			Params  json.RawMessage `json:"params,omitempty"`
+			Result  json.RawMessage `json:"result,omitempty"`
+			Error   *RPCError       `json:"error,omitempty"`
+		}
+		if err := json.Unmarshal([]byte(line), &envelope); err != nil {
 			s.writeError(nil, ErrCodeParseError, "parse error: "+err.Error())
 			continue
+		}
+		if envelope.Method == "" && len(envelope.ID) > 0 {
+			s.deliverClientResponse(Response{
+				JSONRPC: envelope.JSONRPC,
+				ID:      envelope.ID,
+				Result:  envelope.Result,
+				Error:   envelope.Error,
+			})
+			continue
+		}
+
+		req := Request{
+			JSONRPC: envelope.JSONRPC,
+			ID:      envelope.ID,
+			Method:  envelope.Method,
+			Params:  envelope.Params,
 		}
 		if req.JSONRPC != "" && req.JSONRPC != JSONRPCVersion {
 			s.writeError(req.ID, ErrCodeInvalidRequest, "unsupported jsonrpc version")
 			continue
 		}
 
-		// Handle session/prompt asynchronously so session/cancel can arrive mid-turn.
-		if req.Method == MethodSessionPrompt {
+		// Handle session/prompt and authenticate asynchronously so session/cancel
+		// and client elicitation responses can arrive while they are in flight.
+		switch req.Method {
+		case MethodSessionPrompt:
 			r := req
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
 				s.handleSessionPrompt(ctx, &r)
+			}()
+			continue
+		case MethodAuthenticate:
+			r := req
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				s.handleAuthenticate(ctx, &r)
 			}()
 			continue
 		}
@@ -196,8 +244,8 @@ func (s *Server) dispatch(ctx context.Context, req *Request) {
 	switch req.Method {
 	case MethodInitialize:
 		s.handleInitialize(req)
-	case MethodAuthenticate:
-		s.writeResult(req.ID, EmptyObject{})
+	case MethodLogout, MethodAuthLogout:
+		s.handleLogout(req)
 	case MethodSessionNew:
 		s.handleSessionNew(ctx, req)
 	case MethodSessionList:
@@ -220,26 +268,159 @@ func (s *Server) dispatch(ctx context.Context, req *Request) {
 }
 
 func (s *Server) handleInitialize(req *Request) {
+	caps := AgentCapabilities{
+		LoadSession: true,
+		SessionCapabilities: &SessionCapabilities{
+			List:   &EmptyObject{},
+			Resume: &EmptyObject{},
+		},
+		PromptCapabilities: &PromptCapabilities{
+			Image:           true,
+			EmbeddedContext: true,
+		},
+	}
+	authMethods := []AuthMethod{}
+	if s.cfg.SignIn != nil {
+		caps.Auth = &AuthCapabilities{Logout: &EmptyObject{}}
+		authMethods = []AuthMethod{
+			{
+				ID:          "oidc",
+				Type:        "agent",
+				Name:        "Sign in with OIDC",
+				Description: "Sign in to kagent in your browser using your identity",
+			},
+		}
+	}
 	s.writeResult(req.ID, InitializeResult{
-		ProtocolVersion: ProtocolVersion,
-		AgentInfo: Implementation{
-			Name:    AgentName,
-			Title:   AgentTitle,
-			Version: s.cfg.Version,
-		},
-		AgentCapabilities: AgentCapabilities{
-			LoadSession: true,
-			SessionCapabilities: &SessionCapabilities{
-				List:   &EmptyObject{},
-				Resume: &EmptyObject{},
-			},
-			PromptCapabilities: &PromptCapabilities{
-				Image:           true,
-				EmbeddedContext: true,
-			},
-		},
-		AuthMethods: []AuthMethod{},
+		ProtocolVersion:   ProtocolVersion,
+		AgentInfo:         Implementation{Name: AgentName, Title: AgentTitle, Version: s.cfg.Version},
+		AgentCapabilities: caps,
+		AuthMethods:       authMethods,
 	})
+}
+
+func (s *Server) handleAuthenticate(ctx context.Context, req *Request) {
+	if s.cfg.SignIn == nil {
+		s.writeResult(req.ID, EmptyObject{})
+		return
+	}
+	var params AuthenticateParams
+	if len(req.Params) > 0 && string(req.Params) != "null" {
+		if err := json.Unmarshal(req.Params, &params); err != nil {
+			s.writeError(req.ID, ErrCodeInvalidParams, "invalid authenticate params: "+err.Error())
+			return
+		}
+	}
+	if params.MethodID != "" && params.MethodID != "oidc" {
+		s.writeError(req.ID, ErrCodeInvalidParams, fmt.Sprintf("unsupported auth method %q", params.MethodID))
+		return
+	}
+
+	var activeElicitationID string
+	promptFn := func(pctx context.Context, verifyURL, userCode string) error {
+		elicitationID := "kagent-auth-" + uuid.NewString()
+		activeElicitationID = elicitationID
+		msg := "Sign in to kagent in your browser"
+		if userCode != "" {
+			msg = fmt.Sprintf("Sign in to kagent in your browser (code: %s)", userCode)
+		}
+		resp, err := s.callClient(pctx, MethodElicitationCreate, ElicitationCreateURLParams{
+			Mode:          "url",
+			ElicitationID: elicitationID,
+			URL:           verifyURL,
+			Message:       msg,
+			RequestID:     req.ID,
+		})
+		if err != nil {
+			return fmt.Errorf("request browser sign-in: %w", err)
+		}
+		if resp.Error != nil {
+			return fmt.Errorf("client rejected browser sign-in: %s", resp.Error.Message)
+		}
+		var res ElicitationCreateResult
+		if raw, ok := resp.Result.(json.RawMessage); ok && len(raw) > 0 {
+			_ = json.Unmarshal(raw, &res)
+		}
+		if res.Action != "" && res.Action != "accept" {
+			return fmt.Errorf("sign-in %s by user", res.Action)
+		}
+		return nil
+	}
+
+	err := s.cfg.SignIn.SignIn(ctx, promptFn)
+	if activeElicitationID != "" {
+		s.writeJSON(Notification{
+			JSONRPC: JSONRPCVersion,
+			Method:  MethodElicitationComplete,
+			Params:  ElicitationCompleteParams{ElicitationID: activeElicitationID},
+		})
+	}
+	if err != nil {
+		s.writeError(req.ID, ErrCodeAuthRequired, err.Error())
+		return
+	}
+	s.writeResult(req.ID, EmptyObject{})
+}
+
+func (s *Server) handleLogout(req *Request) {
+	if s.cfg.SignIn != nil {
+		if err := s.cfg.SignIn.Logout(); err != nil {
+			s.writeError(req.ID, ErrCodeServerError, fmt.Sprintf("logout: %v", err))
+			return
+		}
+	}
+	s.writeResult(req.ID, EmptyObject{})
+}
+
+func (s *Server) writeBackendError(id json.RawMessage, prefix string, err error) {
+	code := ErrCodeServerError
+	if errors.Is(err, kagent.ErrAuthRequired) || errors.Is(err, kagent.ErrUnauthorized) {
+		code = ErrCodeAuthRequired
+	}
+	s.writeError(id, code, fmt.Sprintf("%s: %v", prefix, err))
+}
+
+func (s *Server) callClient(ctx context.Context, method string, params any) (Response, error) {
+	callID := fmt.Sprintf("kagent-cli-%d", s.callSeq.Add(1))
+	ch := make(chan Response, 1)
+	s.pendingMu.Lock()
+	s.pendingCalls[callID] = ch
+	s.pendingMu.Unlock()
+	defer func() {
+		s.pendingMu.Lock()
+		delete(s.pendingCalls, callID)
+		s.pendingMu.Unlock()
+	}()
+
+	s.writeJSON(OutgoingRequest{
+		JSONRPC: JSONRPCVersion,
+		ID:      callID,
+		Method:  method,
+		Params:  params,
+	})
+
+	select {
+	case <-ctx.Done():
+		return Response{}, ctx.Err()
+	case resp := <-ch:
+		return resp, nil
+	}
+}
+
+func (s *Server) deliverClientResponse(resp Response) {
+	var idStr string
+	if err := json.Unmarshal(resp.ID, &idStr); err != nil {
+		idStr = strings.TrimSpace(string(resp.ID))
+	}
+	s.pendingMu.Lock()
+	ch := s.pendingCalls[idStr]
+	s.pendingMu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- resp:
+		default:
+		}
+	}
 }
 
 func (s *Server) handleSessionNew(ctx context.Context, req *Request) {
@@ -253,7 +434,7 @@ func (s *Server) handleSessionNew(ctx context.Context, req *Request) {
 
 	agents, err := s.listSortedAgents(ctx)
 	if err != nil {
-		s.writeError(req.ID, ErrCodeServerError, fmt.Sprintf("list kagent agents: %v", err))
+		s.writeBackendError(req.ID, "list kagent agents", err)
 		return
 	}
 	if len(agents) == 0 {
@@ -305,7 +486,7 @@ func (s *Server) handleSessionList(ctx context.Context, req *Request) {
 		AllCreators: s.cfg.AllCreators,
 	})
 	if err != nil {
-		s.writeError(req.ID, ErrCodeServerError, fmt.Sprintf("list kagent sessions: %v", err))
+		s.writeBackendError(req.ID, "list kagent sessions", err)
 		return
 	}
 
@@ -376,13 +557,13 @@ func (s *Server) handleSessionLoad(ctx context.Context, req *Request, replayHist
 	kagentID := s.resolveKagentSessionID(acpID)
 	sess, err := s.cfg.Backend.GetSession(ctx, kagentID)
 	if err != nil {
-		s.writeError(req.ID, ErrCodeServerError, fmt.Sprintf("get kagent session %s: %v", kagentID, err))
+		s.writeBackendError(req.ID, fmt.Sprintf("get kagent session %s", kagentID), err)
 		return
 	}
 
 	agents, err := s.listSortedAgents(ctx)
 	if err != nil {
-		s.writeError(req.ID, ErrCodeServerError, fmt.Sprintf("list kagent agents: %v", err))
+		s.writeBackendError(req.ID, "list kagent agents", err)
 		return
 	}
 
@@ -570,7 +751,7 @@ func (s *Server) handleSessionPrompt(ctx context.Context, req *Request) {
 
 	// Lazily bind a new kagent Session on the first real user prompt.
 	if err := s.ensureBoundSession(turnCtx, st, plainText); err != nil {
-		s.writeError(req.ID, ErrCodeServerError, err.Error())
+		s.writeBackendError(req.ID, "create kagent session", err)
 		return
 	}
 
@@ -590,7 +771,7 @@ func (s *Server) handleSessionPrompt(ctx context.Context, req *Request) {
 			s.writeResult(req.ID, SessionPromptResult{StopReason: "cancelled"})
 			return
 		}
-		s.writeError(req.ID, ErrCodeServerError, fmt.Sprintf("send to %s: %v", st.agent.ID(), err))
+		s.writeBackendError(req.ID, fmt.Sprintf("send to %s", st.agent.ID()), err)
 		return
 	}
 

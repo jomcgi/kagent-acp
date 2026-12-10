@@ -21,6 +21,8 @@ import (
 
 // AuthConfig configures how the client authenticates to kagent as the caller.
 type AuthConfig struct {
+	// OIDC optionally handles native browser sign-in (Device Flow / PKCE) and refresh.
+	OIDC *OIDCAuthenticator
 	// Token is a static bearer token.
 	Token string
 	// TokenFile is a path to a bearer token file (re-read periodically on rotation).
@@ -63,6 +65,9 @@ func (a *AuthProvider) BearerToken(ctx context.Context) (string, error) {
 	}
 	if t := strings.TrimSpace(a.cfg.Token); t != "" {
 		return t, nil
+	}
+	if a.cfg.OIDC != nil {
+		return a.cfg.OIDC.BearerToken(ctx)
 	}
 
 	a.mu.Lock()

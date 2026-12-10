@@ -13,7 +13,8 @@ const (
 	ErrCodeMethodNotFound = -32601
 	ErrCodeInvalidParams  = -32602
 	ErrCodeInternalError  = -32603
-	ErrCodeServerError    = -32000
+	ErrCodeAuthRequired   = -32000
+	ErrCodeServerError    = -32001
 )
 
 // ACP protocol constants.
@@ -30,6 +31,10 @@ const (
 const (
 	MethodInitialize             = "initialize"
 	MethodAuthenticate           = "authenticate"
+	MethodLogout                 = "logout"
+	MethodAuthLogout             = "auth/logout"
+	MethodElicitationCreate      = "elicitation/create"
+	MethodElicitationComplete    = "elicitation/complete"
 	MethodSessionNew             = "session/new"
 	MethodSessionList            = "session/list"
 	MethodSessionLoad            = "session/load"
@@ -120,9 +125,15 @@ type PromptCapabilities struct {
 	EmbeddedContext bool `json:"embeddedContext,omitempty"`
 }
 
+// AuthCapabilities advertises optional ACP auth capabilities such as logout.
+type AuthCapabilities struct {
+	Logout *EmptyObject `json:"logout,omitempty"`
+}
+
 // AgentCapabilities advertises ACP agent capabilities.
 type AgentCapabilities struct {
 	LoadSession         bool                 `json:"loadSession"`
+	Auth                *AuthCapabilities    `json:"auth,omitempty"`
 	SessionCapabilities *SessionCapabilities `json:"sessionCapabilities,omitempty"`
 	PromptCapabilities  *PromptCapabilities  `json:"promptCapabilities,omitempty"`
 }
@@ -130,8 +141,41 @@ type AgentCapabilities struct {
 // AuthMethod describes an ACP auth method.
 type AuthMethod struct {
 	ID          string `json:"id"`
+	Type        string `json:"type,omitempty"`
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"`
+}
+
+// AuthenticateParams are the parameters for authenticate.
+type AuthenticateParams struct {
+	MethodID string `json:"methodId"`
+}
+
+// OutgoingRequest is a JSON-RPC 2.0 request sent from agent to client (e.g. elicitation/create).
+type OutgoingRequest struct {
+	JSONRPC string `json:"jsonrpc"`
+	ID      string `json:"id"`
+	Method  string `json:"method"`
+	Params  any    `json:"params,omitempty"`
+}
+
+// ElicitationCreateURLParams asks the ACP client to open a browser sign-in URL.
+type ElicitationCreateURLParams struct {
+	Mode          string          `json:"mode"`
+	ElicitationID string          `json:"elicitationId"`
+	URL           string          `json:"url"`
+	Message       string          `json:"message"`
+	RequestID     json.RawMessage `json:"requestId,omitempty"`
+}
+
+// ElicitationCreateResult is returned by the ACP client for elicitation/create.
+type ElicitationCreateResult struct {
+	Action string `json:"action"`
+}
+
+// ElicitationCompleteParams notifies the ACP client that a URL elicitation finished.
+type ElicitationCompleteParams struct {
+	ElicitationID string `json:"elicitationId"`
 }
 
 // InitializeResult is returned by initialize.
