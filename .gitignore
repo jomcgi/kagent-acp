@@ -1,5 +1,5 @@
-dist/
-kagent-acp
-kagent-acp.exe
+/dist/
+/kagent-acp
+/kagent-acp.exe
 *.test
 coverage.out
