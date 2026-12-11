@@ -19,7 +19,7 @@ import (
 	"github.com/jomcgi/kagent-acp/kagent"
 )
 
-var version = "0.1.0"
+var version = "0.2.0"
 
 type headerSlice []string
 
@@ -53,6 +53,7 @@ func main() {
 		insecureSkipVerify bool
 		streamIdleFlag     time.Duration
 		stateFileFlag      string
+		setupFlag          bool
 		showVersion        bool
 	)
 
@@ -80,6 +81,7 @@ func main() {
 	fs.BoolVar(&insecureSkipVerify, "insecure-skip-verify", false, "Skip TLS certificate verification (dev only)")
 	fs.DurationVar(&streamIdleFlag, "stream-idle", 90*time.Second, "Idle timeout before reconnecting an A2A SSE task stream")
 	fs.StringVar(&stateFileFlag, "state-file", "", "Optional local file persisting ACP draft-to-kagent session ID mappings (default: ~/.cache/kagent-acp/sessions.json)")
+	fs.BoolVar(&setupFlag, "setup", false, "Run interactive setup wizard to write ~/.config/kagent-acp/config.json and exit")
 	fs.BoolVar(&showVersion, "version", false, "Print version and exit")
 
 	if err := fs.Parse(os.Args[1:]); err != nil {
@@ -94,78 +96,96 @@ func main() {
 		return
 	}
 
-	fileCfg, err := loadFileConfig(firstNonEmpty(configFlag, os.Getenv("KAGENT_CONFIG")))
+	configPath := firstNonEmpty(configFlag, os.Getenv("KAGENT_CONFIG"))
+	if setupFlag {
+		if err := runSetupWizard(os.Stdin, os.Stdout, configPath); err != nil {
+			fmt.Fprintf(os.Stderr, "kagent-acp: setup: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	fileCfg, err := loadFileConfig(configPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "kagent-acp: %v\n", err)
 		os.Exit(2)
 	}
 
 	kagentURL := firstNonEmpty(urlFlag, os.Getenv("KAGENT_URL"), fileCfg.URL)
+
+	var (
+		backend    acp.Backend
+		signInFlow acp.SignInFlow
+	)
 	if kagentURL == "" {
-		fmt.Fprintln(os.Stderr, "kagent-acp: --url, KAGENT_URL, or config.json 'url' is required")
-		os.Exit(2)
-	}
-
-	headers := make(map[string]string, len(fileCfg.Headers)+len(headerFlags))
-	for k, v := range fileCfg.Headers {
-		if k = strings.TrimSpace(k); k != "" {
-			headers[k] = strings.TrimSpace(v)
+		backend = acp.UnconfiguredBackend{}
+	} else {
+		headers := make(map[string]string, len(fileCfg.Headers)+len(headerFlags))
+		for k, v := range fileCfg.Headers {
+			if k = strings.TrimSpace(k); k != "" {
+				headers[k] = strings.TrimSpace(v)
+			}
 		}
-	}
-	for _, raw := range headerFlags {
-		k, v, ok := strings.Cut(raw, ":")
-		k = strings.TrimSpace(k)
-		v = strings.TrimSpace(v)
-		if !ok || k == "" {
-			fmt.Fprintf(os.Stderr, "kagent-acp: invalid --header %q (expected 'Key: Value')\n", raw)
-			os.Exit(2)
+		for _, raw := range headerFlags {
+			k, v, ok := strings.Cut(raw, ":")
+			k = strings.TrimSpace(k)
+			v = strings.TrimSpace(v)
+			if !ok || k == "" {
+				fmt.Fprintf(os.Stderr, "kagent-acp: invalid --header %q (expected 'Key: Value')\n", raw)
+				os.Exit(2)
+			}
+			headers[k] = v
 		}
-		headers[k] = v
-	}
 
-	var oidcAuth *kagent.OIDCAuthenticator
-	oidcIssuer := firstNonEmpty(oidcIssuerFlag, os.Getenv("KAGENT_OIDC_ISSUER"), fileCfg.OIDCIssuer)
-	oidcClientID := firstNonEmpty(oidcClientIDFlag, os.Getenv("KAGENT_OIDC_CLIENT_ID"), fileCfg.OIDCClientID)
-	if oidcIssuer != "" || oidcClientID != "" {
-		scopesRaw := firstNonEmpty(oidcScopesFlag, os.Getenv("KAGENT_OIDC_SCOPES"), fileCfg.OIDCScopes, "openid profile email offline_access")
-		scopes := strings.Fields(strings.ReplaceAll(scopesRaw, ",", " "))
-		oidcAuth, err = kagent.NewOIDCAuthenticator(kagent.OIDCConfig{
-			IssuerURL:      oidcIssuer,
-			ClientID:       oidcClientID,
-			ClientSecret:   firstNonEmpty(oidcClientSecFlag, os.Getenv("KAGENT_OIDC_CLIENT_SECRET"), fileCfg.OIDCClientSecret),
-			Scopes:         scopes,
-			Flow:           firstNonEmpty(oidcFlowFlag, os.Getenv("KAGENT_OIDC_FLOW"), fileCfg.OIDCFlow, "auto"),
-			RedirectURI:    firstNonEmpty(oidcRedirectFlag, os.Getenv("KAGENT_OIDC_REDIRECT_URI"), fileCfg.OIDCRedirectURI, "http://localhost:18000"),
-			UseIDToken:     oidcUseIDToken || fileCfg.OIDCUseIDToken,
-			TokenStorePath: firstNonEmpty(oidcTokenStoreFlag, os.Getenv("KAGENT_OIDC_TOKEN_STORE"), fileCfg.OIDCTokenStore),
+		var oidcAuth *kagent.OIDCAuthenticator
+		oidcIssuer := firstNonEmpty(oidcIssuerFlag, os.Getenv("KAGENT_OIDC_ISSUER"), fileCfg.OIDCIssuer)
+		oidcClientID := firstNonEmpty(oidcClientIDFlag, os.Getenv("KAGENT_OIDC_CLIENT_ID"), fileCfg.OIDCClientID)
+		if oidcIssuer != "" || oidcClientID != "" {
+			scopesRaw := firstNonEmpty(oidcScopesFlag, os.Getenv("KAGENT_OIDC_SCOPES"), fileCfg.OIDCScopes, "openid profile email offline_access")
+			scopes := strings.Fields(strings.ReplaceAll(scopesRaw, ",", " "))
+			oidcAuth, err = kagent.NewOIDCAuthenticator(kagent.OIDCConfig{
+				IssuerURL:      oidcIssuer,
+				ClientID:       oidcClientID,
+				ClientSecret:   firstNonEmpty(oidcClientSecFlag, os.Getenv("KAGENT_OIDC_CLIENT_SECRET"), fileCfg.OIDCClientSecret),
+				Scopes:         scopes,
+				Flow:           firstNonEmpty(oidcFlowFlag, os.Getenv("KAGENT_OIDC_FLOW"), fileCfg.OIDCFlow, "auto"),
+				RedirectURI:    firstNonEmpty(oidcRedirectFlag, os.Getenv("KAGENT_OIDC_REDIRECT_URI"), fileCfg.OIDCRedirectURI, "http://localhost:18000"),
+				UseIDToken:     oidcUseIDToken || fileCfg.OIDCUseIDToken,
+				TokenStorePath: firstNonEmpty(oidcTokenStoreFlag, os.Getenv("KAGENT_OIDC_TOKEN_STORE"), fileCfg.OIDCTokenStore),
+			})
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "kagent-acp: %v\n", err)
+				os.Exit(2)
+			}
+		}
+
+		auth := kagent.NewAuthProvider(kagent.AuthConfig{
+			OIDC:      oidcAuth,
+			Token:     firstNonEmpty(tokenFlag, os.Getenv("KAGENT_TOKEN"), fileCfg.Token),
+			TokenFile: firstNonEmpty(tokenFileFlag, os.Getenv("KAGENT_TOKEN_FILE"), fileCfg.TokenFile),
+			TokenCmd:  firstNonEmpty(tokenCmdFlag, os.Getenv("KAGENT_TOKEN_CMD"), fileCfg.TokenCmd),
+			Headers:   headers,
+		})
+
+		client, err := kagent.NewClient(kagent.ClientConfig{
+			URL:                kagentURL,
+			GRPCURL:            firstNonEmpty(grpcURLFlag, os.Getenv("KAGENT_GRPC_URL"), fileCfg.GRPCURL),
+			Auth:               auth,
+			CAFile:             firstNonEmpty(caFileFlag, os.Getenv("KAGENT_CA_FILE"), fileCfg.CAFile),
+			InsecureSkipVerify: insecureSkipVerify || fileCfg.InsecureSkipVerify,
+			StreamIdle:         streamIdleFlag,
 		})
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "kagent-acp: %v\n", err)
-			os.Exit(2)
+			os.Exit(1)
+		}
+		defer client.Close()
+
+		backend = &acp.ClientBackend{Client: client}
+		if oidcAuth != nil {
+			signInFlow = oidcAuth
 		}
 	}
-
-	auth := kagent.NewAuthProvider(kagent.AuthConfig{
-		OIDC:      oidcAuth,
-		Token:     firstNonEmpty(tokenFlag, os.Getenv("KAGENT_TOKEN"), fileCfg.Token),
-		TokenFile: firstNonEmpty(tokenFileFlag, os.Getenv("KAGENT_TOKEN_FILE"), fileCfg.TokenFile),
-		TokenCmd:  firstNonEmpty(tokenCmdFlag, os.Getenv("KAGENT_TOKEN_CMD"), fileCfg.TokenCmd),
-		Headers:   headers,
-	})
-
-	client, err := kagent.NewClient(kagent.ClientConfig{
-		URL:                kagentURL,
-		GRPCURL:            firstNonEmpty(grpcURLFlag, os.Getenv("KAGENT_GRPC_URL"), fileCfg.GRPCURL),
-		Auth:               auth,
-		CAFile:             firstNonEmpty(caFileFlag, os.Getenv("KAGENT_CA_FILE"), fileCfg.CAFile),
-		InsecureSkipVerify: insecureSkipVerify || fileCfg.InsecureSkipVerify,
-		StreamIdle:         streamIdleFlag,
-	})
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "kagent-acp: %v\n", err)
-		os.Exit(1)
-	}
-	defer client.Close()
 
 	stateFile := firstNonEmpty(stateFileFlag, fileCfg.StateFile)
 	if stateFile == "" {
@@ -174,13 +194,8 @@ func main() {
 		}
 	}
 
-	var signInFlow acp.SignInFlow
-	if oidcAuth != nil {
-		signInFlow = oidcAuth
-	}
-
 	srv, err := acp.NewServer(acp.Config{
-		Backend:      &acp.ClientBackend{Client: client},
+		Backend:      backend,
 		SignIn:       signInFlow,
 		Version:      version,
 		Namespace:    firstNonEmpty(namespaceFlag, os.Getenv("KAGENT_NAMESPACE"), fileCfg.Namespace),

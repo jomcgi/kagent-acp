@@ -79,6 +79,51 @@ func (b *ClientBackend) CancelTask(ctx context.Context, agent kagent.AgentRef, t
 	return b.Client.A2A().CancelTask(ctx, agent, taskID)
 }
 
+// UnconfiguredBackend is used when kagent-acp starts without a configured
+// controller URL (for example, on first launch from an ACP Registry install).
+// It allows ACP initialize to succeed and advertise terminal setup auth, while
+// returning ErrAuthRequired on session operations until configured.
+type UnconfiguredBackend struct{}
+
+var errNotConfigured = fmt.Errorf("%w: kagent is not configured yet — run 'kagent-acp --setup' or pass --url", kagent.ErrAuthRequired)
+
+func (UnconfiguredBackend) ListAgents(context.Context, string) ([]kagent.Agent, error) {
+	return nil, errNotConfigured
+}
+func (UnconfiguredBackend) CreateSession(context.Context, kagent.AgentRef, string, string) (*kagent.Session, error) {
+	return nil, errNotConfigured
+}
+func (UnconfiguredBackend) GetSession(context.Context, string) (*kagent.Session, error) {
+	return nil, errNotConfigured
+}
+func (UnconfiguredBackend) ListSessions(context.Context, kagent.ListSessionsOptions) ([]*kagent.Session, error) {
+	return nil, errNotConfigured
+}
+func (UnconfiguredBackend) UpdateSessionName(context.Context, string, string) (*kagent.Session, error) {
+	return nil, errNotConfigured
+}
+func (UnconfiguredBackend) RevertSession(context.Context, string) (*kagent.Session, error) {
+	return nil, errNotConfigured
+}
+func (UnconfiguredBackend) DeleteSession(context.Context, string, bool) (*kagent.Session, error) {
+	return nil, errNotConfigured
+}
+func (UnconfiguredBackend) Send(context.Context, kagent.AgentRef, kagent.Message) (*kagent.Task, error) {
+	return nil, errNotConfigured
+}
+func (UnconfiguredBackend) Subscribe(context.Context, kagent.AgentRef, string, func(kagent.StreamEvent)) (*kagent.Task, error) {
+	return nil, errNotConfigured
+}
+func (UnconfiguredBackend) GetTask(context.Context, kagent.AgentRef, string) (*kagent.Task, error) {
+	return nil, errNotConfigured
+}
+func (UnconfiguredBackend) ListTasks(context.Context, kagent.AgentRef, string) ([]*kagent.Task, error) {
+	return nil, errNotConfigured
+}
+func (UnconfiguredBackend) CancelTask(context.Context, kagent.AgentRef, string) (*kagent.Task, error) {
+	return nil, errNotConfigured
+}
+
 // SignInFlow abstracts interactive sign-in / sign-out (e.g. *kagent.OIDCAuthenticator).
 type SignInFlow interface {
 	SignIn(ctx context.Context, prompt kagent.OIDCPromptFunc) error
@@ -288,6 +333,16 @@ func (s *Server) handleInitialize(req *Request) {
 				Type:        "agent",
 				Name:        "Sign in with OIDC",
 				Description: "Sign in to kagent in your browser using your identity",
+			},
+		}
+	} else {
+		authMethods = []AuthMethod{
+			{
+				ID:          "setup",
+				Type:        "terminal",
+				Name:        "Configure kagent",
+				Description: "Configure kagent controller URL and authentication",
+				Args:        []string{"--setup"},
 			},
 		}
 	}

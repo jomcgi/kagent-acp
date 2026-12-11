@@ -31,9 +31,15 @@ go install github.com/jomcgi/kagent-acp/cmd/kagent-acp@latest
 
 ## Quick start
 
-### 1. Optional config file (`~/.config/kagent-acp/config.json`)
+### 1. Interactive setup or config file (`~/.config/kagent-acp/config.json`)
 
-Instead of passing long argument lists in your editor settings, you can write `~/.config/kagent-acp/config.json` (precedence: CLI flags > environment variables > `config.json`):
+Run the guided setup wizard once (also invoked automatically via ACP Terminal Auth when installed from the ACP Registry):
+
+```bash
+kagent-acp --setup
+```
+
+Or write `~/.config/kagent-acp/config.json` directly (precedence: CLI flags > environment variables > `config.json`):
 
 ```json
 {

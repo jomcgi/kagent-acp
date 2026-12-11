@@ -477,3 +477,60 @@ func TestBuildA2APartsMergesTextBeforeImages(t *testing.T) {
 		t.Fatalf("parts[1] must be raw image part, got %+v", parts[1])
 	}
 }
+
+func TestACPUnconfiguredInitializeAdvertisesTerminalSetupAndRequiresAuth(t *testing.T) {
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+
+	srv, err := NewServer(Config{
+		Backend: UnconfiguredBackend{},
+		Version: "0.2.0",
+		In:      inR,
+		Out:     outW,
+		Err:     &bytes.Buffer{},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.Run(context.Background())
+		outW.Close()
+	}()
+
+	dec := json.NewDecoder(outR)
+	writeMsg := func(v any) {
+		b, _ := json.Marshal(v)
+		_, _ = inW.Write(append(b, '\n'))
+	}
+
+	writeMsg(map[string]any{"jsonrpc": "2.0", "id": 1, "method": MethodInitialize, "params": map[string]any{"protocolVersion": 1}})
+	var r1 struct {
+		Result InitializeResult `json:"result"`
+	}
+	if err := dec.Decode(&r1); err != nil {
+		t.Fatalf("decode init: %v", err)
+	}
+	if len(r1.Result.AuthMethods) != 1 {
+		t.Fatalf("expected 1 terminal auth method, got %+v", r1.Result.AuthMethods)
+	}
+	m := r1.Result.AuthMethods[0]
+	if m.ID != "setup" || m.Type != "terminal" || len(m.Args) != 1 || m.Args[0] != "--setup" {
+		t.Fatalf("unexpected terminal auth method: %+v", m)
+	}
+
+	writeMsg(map[string]any{"jsonrpc": "2.0", "id": 2, "method": MethodSessionNew, "params": map[string]any{}})
+	var r2 Response
+	if err := dec.Decode(&r2); err != nil {
+		t.Fatalf("decode session/new err: %v", err)
+	}
+	if r2.Error == nil || r2.Error.Code != ErrCodeAuthRequired {
+		t.Fatalf("expected -32000 auth required, got %+v", r2.Error)
+	}
+
+	inW.Close()
+	if err := <-done; err != nil {
+		t.Fatalf("Run exited with error: %v", err)
+	}
+}

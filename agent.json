@@ -1,7 +1,7 @@
 {
   "id": "kagent-acp",
   "name": "kagent",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Connect any ACP client directly to Kubernetes-native kagent agents using your own identity.",
   "repository": "https://github.com/jomcgi/kagent-acp",
   "authors": ["Joe McGinley"],
@@ -10,27 +10,35 @@
   "distribution": {
     "binary": {
       "darwin-aarch64": {
-        "archive": "https://github.com/jomcgi/kagent-acp/releases/download/v0.1.0/kagent-acp_0.1.0_darwin_aarch64.tar.gz",
+        "archive": "https://github.com/jomcgi/kagent-acp/releases/download/v0.2.0/kagent-acp_0.2.0_darwin_aarch64.tar.gz",
         "cmd": "./kagent-acp"
       },
       "darwin-x86_64": {
-        "archive": "https://github.com/jomcgi/kagent-acp/releases/download/v0.1.0/kagent-acp_0.1.0_darwin_x86_64.tar.gz",
+        "archive": "https://github.com/jomcgi/kagent-acp/releases/download/v0.2.0/kagent-acp_0.2.0_darwin_x86_64.tar.gz",
         "cmd": "./kagent-acp"
       },
       "linux-aarch64": {
-        "archive": "https://github.com/jomcgi/kagent-acp/releases/download/v0.1.0/kagent-acp_0.1.0_linux_aarch64.tar.gz",
+        "archive": "https://github.com/jomcgi/kagent-acp/releases/download/v0.2.0/kagent-acp_0.2.0_linux_aarch64.tar.gz",
+        "cmd": "./kagent-acp"
+      },
+      "linux-aarch64-musl": {
+        "archive": "https://github.com/jomcgi/kagent-acp/releases/download/v0.2.0/kagent-acp_0.2.0_linux_aarch64.tar.gz",
         "cmd": "./kagent-acp"
       },
       "linux-x86_64": {
-        "archive": "https://github.com/jomcgi/kagent-acp/releases/download/v0.1.0/kagent-acp_0.1.0_linux_x86_64.tar.gz",
+        "archive": "https://github.com/jomcgi/kagent-acp/releases/download/v0.2.0/kagent-acp_0.2.0_linux_x86_64.tar.gz",
+        "cmd": "./kagent-acp"
+      },
+      "linux-x86_64-musl": {
+        "archive": "https://github.com/jomcgi/kagent-acp/releases/download/v0.2.0/kagent-acp_0.2.0_linux_x86_64.tar.gz",
         "cmd": "./kagent-acp"
       },
       "windows-aarch64": {
-        "archive": "https://github.com/jomcgi/kagent-acp/releases/download/v0.1.0/kagent-acp_0.1.0_windows_aarch64.zip",
+        "archive": "https://github.com/jomcgi/kagent-acp/releases/download/v0.2.0/kagent-acp_0.2.0_windows_aarch64.zip",
         "cmd": "./kagent-acp.exe"
       },
       "windows-x86_64": {
-        "archive": "https://github.com/jomcgi/kagent-acp/releases/download/v0.1.0/kagent-acp_0.1.0_windows_x86_64.zip",
+        "archive": "https://github.com/jomcgi/kagent-acp/releases/download/v0.2.0/kagent-acp_0.2.0_windows_x86_64.zip",
         "cmd": "./kagent-acp.exe"
       }
     }

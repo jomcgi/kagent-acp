@@ -140,10 +140,12 @@ type AgentCapabilities struct {
 
 // AuthMethod describes an ACP auth method.
 type AuthMethod struct {
-	ID          string `json:"id"`
-	Type        string `json:"type,omitempty"`
-	Name        string `json:"name"`
-	Description string `json:"description,omitempty"`
+	ID          string            `json:"id"`
+	Type        string            `json:"type,omitempty"`
+	Name        string            `json:"name"`
+	Description string            `json:"description,omitempty"`
+	Args        []string          `json:"args,omitempty"`
+	Env         map[string]string `json:"env,omitempty"`
 }
 
 // AuthenticateParams are the parameters for authenticate.
