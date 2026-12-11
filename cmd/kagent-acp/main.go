@@ -31,6 +31,7 @@ func (h *headerSlice) Set(v string) error {
 
 func main() {
 	var (
+		configFlag         string
 		urlFlag            string
 		grpcURLFlag        string
 		tokenFlag          string
@@ -57,6 +58,7 @@ func main() {
 
 	fs := flag.NewFlagSet("kagent-acp", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
+	fs.StringVar(&configFlag, "config", "", "Path to JSON config file (default: ~/.config/kagent-acp/config.json, env: KAGENT_CONFIG)")
 	fs.StringVar(&urlFlag, "url", "", "kagent controller base URL, e.g. http://127.0.0.1:8083 or https://kagent.example.com (env: KAGENT_URL)")
 	fs.StringVar(&grpcURLFlag, "grpc-url", "", "Optional separate kagent gRPC endpoint if split from --url (env: KAGENT_GRPC_URL)")
 	fs.StringVar(&tokenFlag, "token", "", "Static bearer token for kagent auth (env: KAGENT_TOKEN)")
@@ -65,9 +67,9 @@ func main() {
 	fs.StringVar(&oidcIssuerFlag, "oidc-issuer", "", "OIDC issuer URL for native ACP browser sign-in (env: KAGENT_OIDC_ISSUER)")
 	fs.StringVar(&oidcClientIDFlag, "oidc-client-id", "", "OIDC client ID for native ACP browser sign-in (env: KAGENT_OIDC_CLIENT_ID)")
 	fs.StringVar(&oidcClientSecFlag, "oidc-client-secret", "", "Optional OIDC client secret for confidential clients (env: KAGENT_OIDC_CLIENT_SECRET)")
-	fs.StringVar(&oidcScopesFlag, "oidc-scopes", "openid profile email offline_access", "Space- or comma-separated OIDC scopes (env: KAGENT_OIDC_SCOPES)")
-	fs.StringVar(&oidcFlowFlag, "oidc-flow", "auto", "OIDC sign-in flow: auto (device flow if supported, else PKCE), device, or pkce (env: KAGENT_OIDC_FLOW)")
-	fs.StringVar(&oidcRedirectFlag, "oidc-redirect-uri", "http://localhost:18000", "Local loopback redirect URI for PKCE sign-in (env: KAGENT_OIDC_REDIRECT_URI)")
+	fs.StringVar(&oidcScopesFlag, "oidc-scopes", "", "Space- or comma-separated OIDC scopes (default: 'openid profile email offline_access', env: KAGENT_OIDC_SCOPES)")
+	fs.StringVar(&oidcFlowFlag, "oidc-flow", "", "OIDC sign-in flow: auto (device flow if supported, else PKCE), device, or pkce (default: auto, env: KAGENT_OIDC_FLOW)")
+	fs.StringVar(&oidcRedirectFlag, "oidc-redirect-uri", "", "Local loopback redirect URI for PKCE sign-in (default: http://localhost:18000, env: KAGENT_OIDC_REDIRECT_URI)")
 	fs.BoolVar(&oidcUseIDToken, "oidc-use-id-token", false, "Send OIDC id_token instead of access_token as Bearer credential")
 	fs.StringVar(&oidcTokenStoreFlag, "oidc-token-store", "", "Path to persist OIDC tokens (default: ~/.config/kagent-acp/tokens.json)")
 	fs.Var(&headerFlags, "header", "Repeatable 'Key: Value' header sent on HTTP/gRPC requests (e.g. trusted-proxy headers)")
@@ -92,13 +94,24 @@ func main() {
 		return
 	}
 
-	kagentURL := firstNonEmpty(urlFlag, os.Getenv("KAGENT_URL"))
-	if kagentURL == "" {
-		fmt.Fprintln(os.Stderr, "kagent-acp: --url (or KAGENT_URL) is required")
+	fileCfg, err := loadFileConfig(firstNonEmpty(configFlag, os.Getenv("KAGENT_CONFIG")))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "kagent-acp: %v\n", err)
 		os.Exit(2)
 	}
 
-	headers := make(map[string]string, len(headerFlags))
+	kagentURL := firstNonEmpty(urlFlag, os.Getenv("KAGENT_URL"), fileCfg.URL)
+	if kagentURL == "" {
+		fmt.Fprintln(os.Stderr, "kagent-acp: --url, KAGENT_URL, or config.json 'url' is required")
+		os.Exit(2)
+	}
+
+	headers := make(map[string]string, len(fileCfg.Headers)+len(headerFlags))
+	for k, v := range fileCfg.Headers {
+		if k = strings.TrimSpace(k); k != "" {
+			headers[k] = strings.TrimSpace(v)
+		}
+	}
 	for _, raw := range headerFlags {
 		k, v, ok := strings.Cut(raw, ":")
 		k = strings.TrimSpace(k)
@@ -111,21 +124,20 @@ func main() {
 	}
 
 	var oidcAuth *kagent.OIDCAuthenticator
-	oidcIssuer := firstNonEmpty(oidcIssuerFlag, os.Getenv("KAGENT_OIDC_ISSUER"))
-	oidcClientID := firstNonEmpty(oidcClientIDFlag, os.Getenv("KAGENT_OIDC_CLIENT_ID"))
+	oidcIssuer := firstNonEmpty(oidcIssuerFlag, os.Getenv("KAGENT_OIDC_ISSUER"), fileCfg.OIDCIssuer)
+	oidcClientID := firstNonEmpty(oidcClientIDFlag, os.Getenv("KAGENT_OIDC_CLIENT_ID"), fileCfg.OIDCClientID)
 	if oidcIssuer != "" || oidcClientID != "" {
-		scopesRaw := firstNonEmpty(oidcScopesFlag, os.Getenv("KAGENT_OIDC_SCOPES"))
+		scopesRaw := firstNonEmpty(oidcScopesFlag, os.Getenv("KAGENT_OIDC_SCOPES"), fileCfg.OIDCScopes, "openid profile email offline_access")
 		scopes := strings.Fields(strings.ReplaceAll(scopesRaw, ",", " "))
-		var err error
 		oidcAuth, err = kagent.NewOIDCAuthenticator(kagent.OIDCConfig{
 			IssuerURL:      oidcIssuer,
 			ClientID:       oidcClientID,
-			ClientSecret:   firstNonEmpty(oidcClientSecFlag, os.Getenv("KAGENT_OIDC_CLIENT_SECRET")),
+			ClientSecret:   firstNonEmpty(oidcClientSecFlag, os.Getenv("KAGENT_OIDC_CLIENT_SECRET"), fileCfg.OIDCClientSecret),
 			Scopes:         scopes,
-			Flow:           firstNonEmpty(oidcFlowFlag, os.Getenv("KAGENT_OIDC_FLOW")),
-			RedirectURI:    firstNonEmpty(oidcRedirectFlag, os.Getenv("KAGENT_OIDC_REDIRECT_URI")),
-			UseIDToken:     oidcUseIDToken,
-			TokenStorePath: firstNonEmpty(oidcTokenStoreFlag, os.Getenv("KAGENT_OIDC_TOKEN_STORE")),
+			Flow:           firstNonEmpty(oidcFlowFlag, os.Getenv("KAGENT_OIDC_FLOW"), fileCfg.OIDCFlow, "auto"),
+			RedirectURI:    firstNonEmpty(oidcRedirectFlag, os.Getenv("KAGENT_OIDC_REDIRECT_URI"), fileCfg.OIDCRedirectURI, "http://localhost:18000"),
+			UseIDToken:     oidcUseIDToken || fileCfg.OIDCUseIDToken,
+			TokenStorePath: firstNonEmpty(oidcTokenStoreFlag, os.Getenv("KAGENT_OIDC_TOKEN_STORE"), fileCfg.OIDCTokenStore),
 		})
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "kagent-acp: %v\n", err)
@@ -135,18 +147,18 @@ func main() {
 
 	auth := kagent.NewAuthProvider(kagent.AuthConfig{
 		OIDC:      oidcAuth,
-		Token:     firstNonEmpty(tokenFlag, os.Getenv("KAGENT_TOKEN")),
-		TokenFile: firstNonEmpty(tokenFileFlag, os.Getenv("KAGENT_TOKEN_FILE")),
-		TokenCmd:  firstNonEmpty(tokenCmdFlag, os.Getenv("KAGENT_TOKEN_CMD")),
+		Token:     firstNonEmpty(tokenFlag, os.Getenv("KAGENT_TOKEN"), fileCfg.Token),
+		TokenFile: firstNonEmpty(tokenFileFlag, os.Getenv("KAGENT_TOKEN_FILE"), fileCfg.TokenFile),
+		TokenCmd:  firstNonEmpty(tokenCmdFlag, os.Getenv("KAGENT_TOKEN_CMD"), fileCfg.TokenCmd),
 		Headers:   headers,
 	})
 
 	client, err := kagent.NewClient(kagent.ClientConfig{
 		URL:                kagentURL,
-		GRPCURL:            firstNonEmpty(grpcURLFlag, os.Getenv("KAGENT_GRPC_URL")),
+		GRPCURL:            firstNonEmpty(grpcURLFlag, os.Getenv("KAGENT_GRPC_URL"), fileCfg.GRPCURL),
 		Auth:               auth,
-		CAFile:             firstNonEmpty(caFileFlag, os.Getenv("KAGENT_CA_FILE")),
-		InsecureSkipVerify: insecureSkipVerify,
+		CAFile:             firstNonEmpty(caFileFlag, os.Getenv("KAGENT_CA_FILE"), fileCfg.CAFile),
+		InsecureSkipVerify: insecureSkipVerify || fileCfg.InsecureSkipVerify,
 		StreamIdle:         streamIdleFlag,
 	})
 	if err != nil {
@@ -155,7 +167,7 @@ func main() {
 	}
 	defer client.Close()
 
-	stateFile := strings.TrimSpace(stateFileFlag)
+	stateFile := firstNonEmpty(stateFileFlag, fileCfg.StateFile)
 	if stateFile == "" {
 		if cacheDir, err := os.UserCacheDir(); err == nil && cacheDir != "" {
 			stateFile = filepath.Join(cacheDir, "kagent-acp", "sessions.json")
@@ -171,9 +183,9 @@ func main() {
 		Backend:      &acp.ClientBackend{Client: client},
 		SignIn:       signInFlow,
 		Version:      version,
-		Namespace:    firstNonEmpty(namespaceFlag, os.Getenv("KAGENT_NAMESPACE")),
-		DefaultAgent: firstNonEmpty(defaultAgentFlag, os.Getenv("KAGENT_DEFAULT_AGENT")),
-		AllCreators:  allCreatorsFlag,
+		Namespace:    firstNonEmpty(namespaceFlag, os.Getenv("KAGENT_NAMESPACE"), fileCfg.Namespace),
+		DefaultAgent: firstNonEmpty(defaultAgentFlag, os.Getenv("KAGENT_DEFAULT_AGENT"), fileCfg.DefaultAgent),
+		AllCreators:  allCreatorsFlag || fileCfg.AllCreators,
 		StateFile:    stateFile,
 		In:           os.Stdin,
 		Out:          os.Stdout,
